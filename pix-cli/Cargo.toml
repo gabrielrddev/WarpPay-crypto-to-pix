@@ -1,0 +1,20 @@
+[package]
+name = "pix-cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "pix-cli"
+path = "src/main.rs"
+
+[dependencies]
+common = { path = "../common" }
+tokio = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+dotenvy = { workspace = true }
+reqwest = { workspace = true }
