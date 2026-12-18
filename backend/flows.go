@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -18,21 +19,26 @@ import (
 const (
 	maxRequestBodyBytes = 4 * 1024
 	requestIDBytes      = 12
-	// The CLIs exit with 3 when a charge expires or a deposit never arrives.
-	exitCodeExpired = 3
+	exitCodeExpired     = 3
+	exitCodeNotFound    = 4
+
+	stagePreparing = "preparing"
+	stageCharge    = "charge"
+	stageTransfer  = "transfer"
+	stageDeposit   = "deposit"
+	stagePayout    = "payout"
 )
 
 var (
 	evmAddressPattern = regexp.MustCompile(`^0x[0-9a-fA-F]{40}$`)
-
-	// Event fields copied onto the receipt the browser shows at the end.
-	receiptKeys = []string{
+	txHashPattern     = regexp.MustCompile(`^0x[0-9a-fA-F]{64}$`)
+	zeroAddress       = "0x0000000000000000000000000000000000000000"
+	receiptKeys       = []string{
 		"exchange_rate", "rate_source", "amount_usdt", "amount_usdt_base_units",
-		"tx_hash", "confirmations", "block_number", "confirmed_at",
+		"tx_hash", "confirmations", "block_number", "confirmed_at", "transaction_id",
 		"receive_address", "expected_usdt", "received_usdt_base_units", "payout_id",
+		"payout_provider_fee_cents", "payout_net_cents", "simulated",
 	}
-
-	// What the browser sees when a step fails. The details are in the CLI's logs.
 	failureMessages = map[string]string{
 		"pix":    "The PIX provider could not complete this step.",
 		"crypto": "The blockchain step could not be completed.",
@@ -40,29 +46,32 @@ var (
 )
 
 type app struct {
-	cfg      config
-	deposits *depositReservations
-	// Caps concurrent orders: each one holds a child process and polls providers.
+	cfg       config
+	orders    *orderStore
+	deposits  depositReservations
 	flowSlots chan struct{}
-	// ponytail: one USDT send at a time, so two buys never race for the hot wallet's nonce
-	// or balance; a nonce manager would allow parallel sends if throughput matters.
+	// A single sender prevents two orders from selecting the same wallet nonce.
 	usdtSendMu sync.Mutex
 }
 
-func newApp(cfg config) *app {
+func newApp(cfg config, orders *orderStore) *app {
 	return &app{
 		cfg:       cfg,
-		deposits:  newDepositReservations(cfg.depositTagMax, seconds(cfg.depositTimeoutSecs)),
+		orders:    orders,
+		deposits:  depositReservations{dir: orders.dir, tagMax: cfg.depositTagMax},
 		flowSlots: make(chan struct{}, cfg.maxOpenFlows),
 	}
 }
 
-// flowContext ties every log line and CLI run of one order together.
 type flowContext struct {
-	requestID string
-	log       *slog.Logger
-	stream    *eventStream
-	receipt   map[string]any
+	requestID       string
+	log             *slog.Logger
+	order           *order
+	store           *orderStore
+	key             string
+	token           string
+	publish         func(map[string]any)
+	hasStorageError bool
 }
 
 type buyRequest struct {
@@ -83,221 +92,353 @@ func (a *app) handleConfig(w http.ResponseWriter, _ *http.Request) {
 		"min_payout_cents": a.cfg.minPayoutCents,
 		"max_amount_cents": a.cfg.maxAmountCents,
 		"explorer_tx_url":  a.cfg.explorerTxURL,
+		"polygon_chain_id": a.cfg.polygonChainID,
+		"pix_sandbox":      a.cfg.pixSandbox,
 	})
 	if err != nil {
 		slog.Error("failed to write config response", "error", err)
 	}
 }
 
-// handleBuy: charge amount + fee over PIX, then send USDT worth the amount.
 func (a *app) handleBuy(w http.ResponseWriter, r *http.Request) {
-	flow, ok := a.startFlow(w, "buy")
-	if !ok {
+	var request buyRequest
+	if err := decodeBody(w, r, &request); err != nil {
+		a.rejectRequest(w, "invalid request body", err)
 		return
 	}
-	var req buyRequest
-	if err := decodeBody(w, r, &req); err != nil {
-		flow.reject("invalid request body", err)
+	if err := a.validateBuy(request); err != nil {
+		a.rejectRequest(w, err.Error(), err)
 		return
 	}
-	if err := a.validateBuy(req); err != nil {
-		flow.reject(err.Error(), err)
+
+	pixTotal := request.AmountCents + a.cfg.feeCents
+	entry := order{Flow: "buy", ToAddress: request.ToAddress, Receipt: map[string]any{
+		"flow": "buy", "fee_cents": a.cfg.feeCents, "net_brl_cents": request.AmountCents,
+		"pix_total_cents": pixTotal,
+	}}
+	flow, release, accepted := a.acceptOrder(w, r, &entry)
+	if !accepted {
 		return
 	}
-	if !a.takeFlowSlot(flow) {
-		return
-	}
-	defer a.releaseFlowSlot()
+	defer release()
 	ctx, cancel := a.detachedContext(r)
 	defer cancel()
 
-	pixTotal := req.AmountCents + a.cfg.feeCents
-	flow.receipt = map[string]any{"flow": "buy", "fee_cents": a.cfg.feeCents, "net_brl_cents": req.AmountCents, "pix_total_cents": pixTotal}
-	flow.stream.send(map[string]any{"stage": "backend", "event": "quote", "net_cents": req.AmountCents, "fee_cents": a.cfg.feeCents, "pix_total_cents": pixTotal})
-	flow.log.Info("buy started", "net_brl_cents", req.AmountCents, "pix_total_cents", pixTotal, "to_address", req.ToAddress)
+	quoteArgs := []string{"quote-usdt", "--amount-brl-cents", strconv.FormatInt(request.AmountCents, 10), "--check-funding-to", request.ToAddress}
+	if !a.quote(ctx, flow, quoteArgs) || !flow.checkpoint(stageCharge) {
+		return
+	}
+	a.chargeBuy(ctx, flow, pixTotal)
+}
 
-	pixArgs := []string{
-		"create-and-watch", "--amount-cents", itoa(pixTotal), "--external-id", flow.requestID,
-		"--expires-in-secs", itoa(a.cfg.pixExpiresSecs), "--poll-interval-ms", itoa(a.cfg.pollIntervalMs),
+func (a *app) chargeBuy(ctx context.Context, flow *flowContext, pixTotal int64) {
+	args := []string{
+		"create-and-watch", "--amount-cents", strconv.FormatInt(pixTotal, 10), "--external-id", flow.requestID,
+		"--expires-in-secs", strconv.FormatInt(a.cfg.pixExpiresSecs, 10), "--poll-interval-ms", strconv.FormatInt(a.cfg.pollIntervalMs, 10),
 	}
 	if a.cfg.pixSandbox {
-		pixArgs = append(pixArgs, "--sandbox")
+		args = append(args, "--sandbox")
 	}
 	isPaid := false
-	pixExit := a.runCLI(ctx, flow, cliCall{binary: "pix-cli", args: pixArgs}, func(event map[string]any) {
-		flow.relay("pix", event)
-		if event["event"] == "payment_confirmed" {
+	exit := a.runCLI(ctx, flow, cliCall{binary: "pix-cli", args: args}, func(event map[string]any) {
+		if event["event"] == "payment_confirmed" && readEventInteger(event, "amount_cents") == strconv.FormatInt(pixTotal, 10) {
 			isPaid = true
+			flow.order.Receipt["pix_paid"] = true
+		} else if event["event"] == "payment_confirmed" {
+			flow.log.Error("confirmed charge amount did not match", "transaction_id", event["transaction_id"])
+			return
 		}
+		flow.relay("pix", event)
 	})
-	if !isPaid {
-		flow.stop(stopReason(pixExit, "expired", "pix_error"))
-		return
+	switch {
+	case isPaid:
+		a.sendUSDT(ctx, flow)
+	case exit == exitCodeExpired:
+		flow.stop(orderStopped, "expired")
+	default:
+		flow.stop(orderNeedsReview, "needs_review")
 	}
-
-	cryptoExit := a.sendUSDT(ctx, flow, req)
-	if cryptoExit != 0 {
-		flow.log.Error("PIX was paid but the USDT was not delivered; needs manual follow-up",
-			"exit_code", cryptoExit, "net_brl_cents", req.AmountCents, "tx_hash", flow.receipt["tx_hash"])
-	}
-	flow.finish(cryptoExit == 0)
 }
 
-// handleSell: quote the amount in USDT, wait for that exact deposit, then pay
-// amount - fee over PIX.
 func (a *app) handleSell(w http.ResponseWriter, r *http.Request) {
-	flow, ok := a.startFlow(w, "sell")
-	if !ok {
+	var request sellRequest
+	if err := decodeBody(w, r, &request); err != nil {
+		a.rejectRequest(w, "invalid request body", err)
 		return
 	}
-	var req sellRequest
-	if err := decodeBody(w, r, &req); err != nil {
-		flow.reject("invalid request body", err)
+	if err := a.validateSell(request); err != nil {
+		a.rejectRequest(w, err.Error(), err)
 		return
 	}
-	if err := a.validateSell(req); err != nil {
-		flow.reject(err.Error(), err)
+	if _, valid := readOrderKey(r); !valid {
+		http.Error(w, "invalid order token", http.StatusBadRequest)
 		return
 	}
-	if !a.takeFlowSlot(flow) {
+
+	payout := request.AmountCents - a.cfg.feeCents
+	entry := order{Flow: "sell", PixKeyType: request.PixKeyType, Receipt: map[string]any{
+		"flow": "sell", "fee_cents": a.cfg.feeCents, "gross_brl_cents": request.AmountCents,
+		"payout_cents": payout, "simulated": a.cfg.pixSandbox,
+	}}
+	if !a.cfg.pixSandbox {
+		sealed, err := sealOrderValue(r.Header.Get(orderHeader), pixKeyPurpose, request.PixKey)
+		if err != nil {
+			slog.Error("failed to protect PIX destination", "error", err)
+			http.Error(w, "order unavailable", http.StatusInternalServerError)
+			return
+		}
+		entry.SealedPixKey = sealed
+	}
+
+	flow, release, accepted := a.acceptOrder(w, r, &entry)
+	if !accepted {
 		return
 	}
-	defer a.releaseFlowSlot()
+	defer release()
 	ctx, cancel := a.detachedContext(r)
 	defer cancel()
 
-	payout := req.AmountCents - a.cfg.feeCents
-	flow.receipt = map[string]any{"flow": "sell", "fee_cents": a.cfg.feeCents, "gross_brl_cents": req.AmountCents, "payout_cents": payout}
-	flow.stream.send(map[string]any{"stage": "backend", "event": "quote", "gross_brl_cents": req.AmountCents, "fee_cents": a.cfg.feeCents, "payout_cents": payout})
-	flow.log.Info("sell started", "gross_brl_cents", req.AmountCents, "payout_cents", payout, "pix_key_type", req.PixKeyType)
-
-	expectedUnits, ok := a.reserveDeposit(ctx, flow, req.AmountCents)
-	if !ok {
+	if !a.quote(ctx, flow, []string{"quote-usdt", "--amount-brl-cents", strconv.FormatInt(request.AmountCents, 10)}) {
 		return
 	}
-	defer a.deposits.release(expectedUnits)
-
-	if !a.waitForDeposit(ctx, flow, expectedUnits) {
+	units, err := a.deposits.reserve(entry.QuotedUnits, entry.ID)
+	if err != nil {
+		flow.log.Warn("could not reserve deposit amount", "error", err, "quoted_units", entry.QuotedUnits)
+		flow.stop(orderStopped, "deposit_unavailable")
 		return
 	}
-
-	payoutCall := cliCall{
-		binary: "pix-cli",
-		args: []string{
-			"payout", "--amount-cents", itoa(payout), "--pix-key-type", req.PixKeyType, "--external-id", flow.requestID,
-			"--timeout-secs", itoa(a.cfg.payoutTimeoutSecs), "--poll-interval-ms", itoa(a.cfg.pollIntervalMs),
-		},
-		extraEnv: []string{"PAYOUT_PIX_KEY=" + req.PixKey},
+	entry.DepositUnits = units
+	if !flow.checkpoint(stageDeposit) || !a.waitForDeposit(ctx, flow) {
+		return
 	}
-	payoutExit := a.runCLI(ctx, flow, payoutCall, func(event map[string]any) {
-		flow.relay("pix", event)
-	})
-	if payoutExit != 0 {
-		flow.log.Error("USDT was received but the PIX payout did not complete; needs manual follow-up",
-			"exit_code", payoutExit, "payout_cents", payout, "deposit_tx_hash", flow.receipt["tx_hash"], "payout_id", flow.receipt["payout_id"])
-	}
-	flow.finish(payoutExit == 0)
+	a.sendPayout(ctx, flow, request.PixKey, payout)
 }
 
-// reserveDeposit quotes the BRL amount in USDT units and reserves an exact amount near
-// that quote that no other open order is waiting for.
-func (a *app) reserveDeposit(ctx context.Context, flow flowContext, amountCents int64) (uint64, bool) {
-	quoted := ""
-	quoteArgs := []string{"quote-usdt", "--amount-brl-cents", itoa(amountCents)}
-	quoteExit := a.runCLI(ctx, flow, cliCall{binary: "crypto-cli", args: quoteArgs}, func(event map[string]any) {
+func (a *app) quote(ctx context.Context, flow *flowContext, args []string) bool {
+	var units string
+	exit := a.runCLI(ctx, flow, cliCall{binary: "crypto-cli", args: args}, func(event map[string]any) {
 		if event["event"] == "usdt_quoted" {
-			flow.capture(event)
-			quoted, _ = event["quoted_usdt_base_units"].(string)
-			return
+			units, _ = event["quoted_usdt_base_units"].(string)
 		}
 		flow.relay("crypto", event)
 	})
-	quotedUnits, err := strconv.ParseUint(quoted, 10, 64)
-	if quoteExit != 0 || err != nil {
-		flow.log.Error("could not quote the deposit", "exit_code", quoteExit, "quoted", quoted, "error", err)
-		flow.stop("quote_error")
-		return 0, false
+	quoted, err := strconv.ParseUint(units, 10, 64)
+	if exit != 0 || err != nil || quoted == 0 {
+		flow.log.Error("could not quote USDT", "exit_code", exit, "error", err)
+		flow.stop(orderStopped, "quote_error")
+		return false
 	}
-
-	expectedUnits, err := a.deposits.reserve(quotedUnits)
-	if err != nil {
-		flow.log.Warn("no free deposit amount", "quoted_units", quotedUnits, "error", err)
-		flow.stop("too_many_open_orders")
-		return 0, false
-	}
-	flow.log.Info("deposit amount reserved", "quoted_units", quotedUnits, "expected_units", expectedUnits)
-	return expectedUnits, true
+	flow.order.QuotedUnits = quoted
+	return !flow.hasStorageError
 }
 
-func (a *app) waitForDeposit(ctx context.Context, flow flowContext, expectedUnits uint64) bool {
-	watchArgs := []string{
-		"watch-usdt",
-		"--expected-base-units", strconv.FormatUint(expectedUnits, 10),
-		"--confirmations", itoa(a.cfg.confirmations),
-		"--deposit-timeout-secs", itoa(a.cfg.depositTimeoutSecs),
-		"--confirmation-timeout-secs", itoa(a.cfg.confirmationTimeoutSecs),
-		"--poll-interval-ms", itoa(a.cfg.pollIntervalMs),
+func (a *app) waitForDeposit(ctx context.Context, flow *flowContext) bool {
+	entry := flow.order
+	scanSeconds := a.cfg.depositTimeoutSecs
+	if entry.DepositFromBlock > 0 {
+		scanSeconds += a.cfg.confirmationTimeoutSecs
+	}
+	args := []string{
+		"watch-usdt", "--expected-base-units", strconv.FormatUint(entry.DepositUnits, 10),
+		"--confirmations", strconv.FormatInt(a.cfg.confirmations, 10), "--deposit-timeout-secs", strconv.FormatInt(scanSeconds, 10),
+		"--confirmation-timeout-secs", strconv.FormatInt(a.cfg.confirmationTimeoutSecs, 10), "--poll-interval-ms", strconv.FormatInt(a.cfg.pollIntervalMs, 10),
+	}
+	if entry.DepositFromBlock > 0 {
+		args = append(args, "--from-block", strconv.FormatUint(entry.DepositFromBlock, 10),
+			"--deposit-expires-at-ms", strconv.FormatInt(entry.DepositExpiresAt, 10))
 	}
 	isDeposited := false
-	watchExit := a.runCLI(ctx, flow, cliCall{binary: "crypto-cli", args: watchArgs}, func(event map[string]any) {
-		flow.relay("crypto", event)
-		if event["event"] == "deposit_confirmed" {
+	exit := a.runCLI(ctx, flow, cliCall{binary: "crypto-cli", args: args}, func(event map[string]any) {
+		switch event["event"] {
+		case "awaiting_deposit":
+			block, blockErr := strconv.ParseUint(readEventInteger(event, "from_block"), 10, 64)
+			expiresAt, timeErr := strconv.ParseInt(readEventInteger(event, "deposit_expires_at"), 10, 64)
+			if blockErr != nil || timeErr != nil || block == 0 || expiresAt <= 0 {
+				flow.log.Error("invalid deposit window", "error", errors.Join(blockErr, timeErr))
+				return
+			}
+			entry.DepositFromBlock, entry.DepositExpiresAt = block, expiresAt
+		case "deposit_confirmed":
+			if readEventInteger(event, "received_usdt_base_units") != strconv.FormatUint(entry.DepositUnits, 10) {
+				flow.log.Error("confirmed deposit amount did not match", "tx_hash", event["tx_hash"])
+				return
+			}
 			isDeposited = true
+			entry.Receipt["deposit_confirmed"] = true
 		}
+		flow.relay("crypto", event)
 	})
 	if isDeposited {
-		return true
+		return !flow.hasStorageError
 	}
-	if depositTx, isSeen := flow.receipt["tx_hash"]; isSeen {
-		flow.log.Error("USDT deposit was seen but not confirmed; no payout made, needs manual follow-up",
-			"exit_code", watchExit, "deposit_tx_hash", depositTx, "expected_units", expectedUnits)
+	if _, seen := entry.Receipt["tx_hash"]; seen || exit != exitCodeExpired {
+		flow.stop(orderNeedsReview, "needs_review")
+	} else {
+		flow.stop(orderStopped, "deposit_timeout")
 	}
-	flow.stop(stopReason(watchExit, "deposit_timeout", "deposit_error"))
 	return false
 }
 
-// sendUSDT runs one send at a time; see usdtSendMu.
-func (a *app) sendUSDT(ctx context.Context, flow flowContext, req buyRequest) int {
+func (a *app) sendUSDT(ctx context.Context, flow *flowContext) {
 	a.usdtSendMu.Lock()
 	defer a.usdtSendMu.Unlock()
-	// A fresh deadline, started once the lock is held: the customer has already paid, so
-	// time spent waiting for the PIX or for other sends must not cut this send short.
+	if !flow.checkpoint(stageTransfer) {
+		return
+	}
+	// The customer already paid. Time in the wallet queue should not consume the send window.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), seconds(a.cfg.maxFlowSecs))
 	defer cancel()
-	sendArgs := []string{
-		"send-usdt", "--amount-brl-cents", itoa(req.AmountCents), "--to-address", req.ToAddress,
-		"--confirmations", itoa(a.cfg.confirmations),
-		"--broadcast-timeout-secs", itoa(a.cfg.broadcastTimeoutSecs), "--poll-interval-ms", itoa(a.cfg.pollIntervalMs),
+	args := []string{
+		"send-usdt", "--expected-base-units", strconv.FormatUint(flow.order.QuotedUnits, 10),
+		"--to-address", flow.order.ToAddress, "--confirmations", strconv.FormatInt(a.cfg.confirmations, 10),
+		"--broadcast-timeout-secs", strconv.FormatInt(a.cfg.broadcastTimeoutSecs, 10), "--poll-interval-ms", strconv.FormatInt(a.cfg.pollIntervalMs, 10),
 	}
-	return a.runCLI(ctx, flow, cliCall{binary: "crypto-cli", args: sendArgs}, func(event map[string]any) {
-		flow.relay("crypto", event)
+	a.finishAfterCLI(ctx, flow, cliCall{binary: "crypto-cli", args: args}, "crypto", "tx_confirmed")
+}
+
+func (a *app) sendPayout(ctx context.Context, flow *flowContext, pixKey string, amount int64) {
+	if !flow.checkpoint(stagePayout) {
+		return
+	}
+	if a.cfg.pixSandbox {
+		flow.relay("pix", map[string]any{"event": "payout_completed", "simulated": true, "payout_net_cents": amount})
+		flow.finish()
+		return
+	}
+	call := cliCall{
+		binary: "pix-cli",
+		args: []string{
+			"payout", "--amount-cents", strconv.FormatInt(amount, 10), "--pix-key-type", flow.order.PixKeyType,
+			"--external-id", flow.requestID, "--timeout-secs", strconv.FormatInt(a.cfg.payoutTimeoutSecs, 10),
+			"--poll-interval-ms", strconv.FormatInt(a.cfg.pollIntervalMs, 10),
+		},
+		extraEnv: []string{"PAYOUT_PIX_KEY=" + pixKey},
+	}
+	a.finishAfterCLI(ctx, flow, call, "pix", "payout_completed")
+}
+
+func (a *app) finishAfterCLI(ctx context.Context, flow *flowContext, call cliCall, stage, terminalEvent string) {
+	confirmed := false
+	a.runCLI(ctx, flow, call, func(event map[string]any) {
+		if event["event"] == "tx_prepared" && !flow.savePreparedTransfer(event) {
+			return
+		}
+		if event["event"] == terminalEvent {
+			if terminalEvent == "tx_confirmed" {
+				hash, _ := flow.order.Receipt["tx_hash"].(string)
+				if !txHashPattern.MatchString(hash) || event["tx_hash"] != hash {
+					flow.log.Error("confirmed transfer did not match the prepared hash")
+					return
+				}
+			}
+			if terminalEvent == "payout_completed" && readEventInteger(event, "amount_cents") != readEventInteger(flow.order.Receipt, "payout_cents") {
+				flow.log.Error("confirmed PIX amount did not match", "payout_id", event["payout_id"])
+				return
+			}
+			confirmed = true
+		}
+		flow.relay(stage, event)
 	})
+	if confirmed {
+		flow.finish()
+	} else {
+		flow.stop(orderNeedsReview, "needs_review")
+	}
 }
 
-func (a *app) startFlow(w http.ResponseWriter, flowName string) (flowContext, bool) {
-	requestID, err := newRequestID()
-	if err != nil {
-		slog.Error("failed to generate request id", "flow", flowName, "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return flowContext{}, false
+func (f *flowContext) savePreparedTransfer(event map[string]any) bool {
+	encoded, _ := event["signed_transfer"].(string)
+	if encoded == "" {
+		f.log.Error("prepared transaction did not include a signed transfer")
+		f.hasStorageError = true
+		return false
 	}
-	log := slog.With("request_id", requestID, "flow", flowName)
-	stream, err := openEventStream(w, log)
+	sealed, err := sealOrderValue(f.token, transferPurpose, encoded)
 	if err != nil {
-		log.Error("failed to open event stream", "error", err)
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return flowContext{}, false
+		f.log.Error("failed to protect signed transfer", "error", err)
+		f.hasStorageError = true
+		return false
 	}
-	return flowContext{requestID: requestID, log: log, stream: stream, receipt: map[string]any{}}, true
+	f.order.SealedTransfer = sealed
+	return true
 }
 
-// takeFlowSlot tells the browser to come back later when too many orders are open.
-func (a *app) takeFlowSlot(flow flowContext) bool {
+func (a *app) acceptOrder(w http.ResponseWriter, r *http.Request, entry *order) (*flowContext, func(), bool) {
+	key, valid := readOrderKey(r)
+	if !valid {
+		http.Error(w, "invalid order token", http.StatusBadRequest)
+		return &flowContext{}, func() {}, false
+	}
+	if !a.takeFlowSlot() {
+		a.rejectRequest(w, "the server is busy, try again in a few minutes", errors.New("all flow slots are taken"))
+		return &flowContext{}, func() {}, false
+	}
+	stream, err := openEventStream(w, a.cfg.streamWriteTimeout())
+	if err != nil {
+		a.releaseFlowSlot()
+		http.Error(w, "streaming unavailable", http.StatusInternalServerError)
+		return &flowContext{}, func() {}, false
+	}
+	id, err := newRequestID()
+	if err != nil {
+		a.releaseFlowSlot()
+		slog.Error("failed to generate order id", "error", err)
+		http.Error(w, "order unavailable", http.StatusInternalServerError)
+		return &flowContext{}, func() {}, false
+	}
+	entry.ID = id
+	entry.State = orderRunning
+	entry.Stage = stagePreparing
+	entry.Network = a.cfg.polygonChainID
+	entry.Profile = a.cfg.profile
+	entry.CreatedAt = nowMillis()
+	entry.Events = []map[string]any{{"stage": "backend", "event": "order_started", "order_id": id, "elapsed_ms": 0}}
+	if err := a.orders.begin(key, entry); err != nil {
+		a.releaseFlowSlot()
+		if errors.Is(err, errOrderExists) {
+			http.Error(w, "order already exists", http.StatusConflict)
+		} else {
+			slog.Error("failed to create order", "request_id", id, "error", err)
+			http.Error(w, "order unavailable", http.StatusInternalServerError)
+		}
+		return &flowContext{}, func() {}, false
+	}
+
+	flow := a.orderFlow(key, r.Header.Get(orderHeader), entry)
+	stream.open(flow.log)
+	flow.publish = stream.send
+	flow.publish(entry.Events[0])
+	return flow, func() {
+		a.orders.release(key)
+		a.releaseFlowSlot()
+	}, true
+}
+
+func (a *app) orderFlow(key, token string, entry *order) *flowContext {
+	return &flowContext{
+		requestID: entry.ID, order: entry, store: a.orders, key: key, token: token,
+		log:     slog.With("request_id", entry.ID, "flow", entry.Flow),
+		publish: func(map[string]any) {},
+	}
+}
+
+func (a *app) rejectRequest(w http.ResponseWriter, message string, cause error) {
+	log := slog.Default()
+	log.Info("request rejected", "reason", cause)
+	stream, err := openEventStream(w, a.cfg.streamWriteTimeout())
+	if err != nil {
+		http.Error(w, message, http.StatusBadRequest)
+		return
+	}
+	stream.open(log)
+	stream.send(map[string]any{"stage": "backend", "event": "error", "message": message})
+}
+
+func (a *app) takeFlowSlot() bool {
 	select {
 	case a.flowSlots <- struct{}{}:
 		return true
 	default:
-		flow.reject("the server is busy, try again in a few minutes", errors.New("all flow slots are taken"))
 		return false
 	}
 }
@@ -306,31 +447,28 @@ func (a *app) releaseFlowSlot() {
 	<-a.flowSlots
 }
 
-// detachedContext outlives the request on purpose: once the customer pays or deposits,
-// closing the tab must not stop the step that sends their money. It is still bounded by
-// the maximum flow duration.
 func (a *app) detachedContext(r *http.Request) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(r.Context()), seconds(a.cfg.maxFlowSecs))
 }
 
-func (a *app) validateBuy(req buyRequest) error {
-	if err := a.validateAmount(req.AmountCents); err != nil {
+func (a *app) validateBuy(request buyRequest) error {
+	if err := a.validateAmount(request.AmountCents); err != nil {
 		return err
 	}
-	if !evmAddressPattern.MatchString(req.ToAddress) {
-		return errors.New("to_address must be a Polygon address (0x + 40 hex characters)")
+	if !evmAddressPattern.MatchString(request.ToAddress) || request.ToAddress == zeroAddress {
+		return errors.New("to_address must be a nonzero Polygon address (0x + 40 hex characters)")
 	}
 	return nil
 }
 
-func (a *app) validateSell(req sellRequest) error {
-	if err := a.validateAmount(req.AmountCents); err != nil {
+func (a *app) validateSell(request sellRequest) error {
+	if err := a.validateAmount(request.AmountCents); err != nil {
 		return err
 	}
-	if err := validatePixKey(req.PixKeyType, req.PixKey); err != nil {
+	if err := validatePixKey(request.PixKeyType, request.PixKey); err != nil {
 		return err
 	}
-	if req.AmountCents-a.cfg.feeCents < a.cfg.minPayoutCents {
+	if request.AmountCents-a.cfg.feeCents < a.cfg.minPayoutCents {
 		return fmt.Errorf("amount minus the fee must be at least %d centavos", a.cfg.minPayoutCents)
 	}
 	return nil
@@ -343,50 +481,64 @@ func (a *app) validateAmount(amountCents int64) error {
 	return nil
 }
 
-func stopReason(exitCode int, onTimeout, onError string) string {
-	if exitCode == exitCodeExpired {
-		return onTimeout
-	}
-	return onError
+func (f *flowContext) checkpoint(stage string) bool {
+	f.order.Stage = stage
+	return f.save()
 }
 
-// relay forwards one CLI event to the browser. A failure reaches the browser only as a
-// short message; the CLI has already logged the full error.
-func (f flowContext) relay(stage string, event map[string]any) {
+func (f *flowContext) save() bool {
+	if f.hasStorageError {
+		return false
+	}
+	if err := f.store.save(f.key, f.order); err != nil {
+		f.log.Error("failed to save order", "stage", f.order.Stage, "error", err)
+		f.hasStorageError = true
+		f.publish(map[string]any{"stage": "backend", "event": "error", "message": "The order could not be updated. Check its status before retrying."})
+		return false
+	}
+	return true
+}
+
+func (f *flowContext) relay(stage string, event map[string]any) {
+	delete(event, "signed_transfer")
 	if event["event"] == "error" {
 		event = map[string]any{"event": "error", "message": failureMessages[stage]}
 	}
 	event["stage"] = stage
-	f.capture(event)
-	f.stream.send(event)
+	for _, key := range receiptKeys {
+		if value, exists := event[key]; exists {
+			f.order.Receipt[key] = value
+		}
+	}
+	f.emit(event)
 }
 
-func (f flowContext) capture(event map[string]any) {
-	for _, key := range receiptKeys {
-		if value, ok := event[key]; ok {
-			f.receipt[key] = value
-		}
+func (f *flowContext) emit(event map[string]any) {
+	event["elapsed_ms"] = max(0, nowMillis()-f.order.CreatedAt)
+	f.order.Events = append(f.order.Events, event)
+	if f.save() {
+		f.publish(event)
 	}
 }
 
-func (f flowContext) reject(userMessage string, cause error) {
-	f.log.Info("request rejected", "reason", cause)
-	f.stream.send(map[string]any{"stage": "backend", "event": "error", "message": userMessage})
+func (f *flowContext) stop(state, reason string) {
+	f.log.Warn("order stopped", "reason", reason, "stage", f.order.Stage, "receipt", f.order.Receipt)
+	f.order.State = state
+	f.order.Receipt["success"] = false
+	if state == orderStopped {
+		f.order.SealedPixKey = ""
+	}
+	f.emit(map[string]any{"stage": "backend", "event": "stopped", "reason": reason, "success": false, "receipt": f.order.Receipt})
 }
 
-func (f flowContext) stop(reason string) {
-	f.log.Warn("flow stopped", "reason", reason)
-	f.stream.send(map[string]any{"stage": "backend", "event": "stopped", "reason": reason, "receipt": f.receipt})
+func (f *flowContext) finish() {
+	f.order.State = orderCompleted
+	f.order.SealedPixKey = ""
+	f.order.SealedTransfer = ""
+	f.order.Receipt["success"] = true
+	f.emit(map[string]any{"stage": "backend", "event": "done", "success": true, "receipt": f.order.Receipt})
 }
 
-func (f flowContext) finish(isSuccess bool) {
-	f.log.Info("flow finished", "success", isSuccess)
-	f.receipt["success"] = isSuccess
-	f.stream.send(map[string]any{"stage": "backend", "event": "done", "success": isSuccess, "receipt": f.receipt})
-}
-
-// decodeBody accepts only application/json. Browsers cannot send that cross-origin
-// without a CORS preflight, which this server never approves.
 func decodeBody(w http.ResponseWriter, r *http.Request, target any) error {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
@@ -394,7 +546,14 @@ func decodeBody(w http.ResponseWriter, r *http.Request, target any) error {
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
 	decoder.DisallowUnknownFields()
-	return decoder.Decode(target)
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("expected exactly one JSON object")
+	}
+	return nil
 }
 
 func newRequestID() (string, error) {
@@ -405,6 +564,14 @@ func newRequestID() (string, error) {
 	return "ord_" + hex.EncodeToString(random), nil
 }
 
-func itoa(value int64) string {
-	return strconv.FormatInt(value, 10)
+func readEventInteger(event map[string]any, key string) string {
+	value, _ := event[key].(json.Number)
+	if value != "" {
+		return value.String()
+	}
+	if integer, ok := event[key].(int64); ok {
+		return strconv.FormatInt(integer, 10)
+	}
+	text, _ := event[key].(string)
+	return text
 }

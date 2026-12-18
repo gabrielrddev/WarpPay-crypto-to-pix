@@ -3,16 +3,24 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
-	"time"
 )
 
-const validAddress = "0xde0b295669a9fd93d5f28d9ec85e40f4cb697bae"
+const validAddress = "0x000000000000000000000000000000000000dEaD"
+const testTxHash = "0x1111111111111111111111111111111111111111111111111111111111111111"
+
+var testTokens atomic.Uint64
+
+func nextToken() string {
+	return fmt.Sprintf("00000000-0000-4000-8000-%012x", testTokens.Add(1))
+}
 
 func testConfig(binDir string) config {
 	return config{
@@ -27,7 +35,25 @@ func testConfig(binDir string) config {
 		confirmationTimeoutSecs: 60,
 		maxFlowSecs:             300,
 		pollIntervalMs:          10,
+		streamWriteTimeoutMs:    1000,
 	}
+}
+
+func newTestApp(t *testing.T, cfg config) *app {
+	t.Helper()
+	if cfg.stateDir == "" {
+		cfg.stateDir = filepath.Join(t.TempDir(), "orders")
+	}
+	store, lock, err := openOrderStore(cfg.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := lock.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return newApp(cfg, store)
 }
 
 // writeFakeCLI puts a shell script named like a real CLI into binDir, so tests never
@@ -42,8 +68,13 @@ func writeFakeCLI(t *testing.T, binDir, name, script string) {
 
 func postJSON(t *testing.T, a *app, ctx context.Context, path, body string) string {
 	t.Helper()
+	return sendJSON(a, ctx, path, body, nextToken()).Body.String()
+}
+
+func sendJSON(a *app, ctx context.Context, path, body, token string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
 	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(orderHeader, token)
 	recorder := httptest.NewRecorder()
 	switch path {
 	case "/api/buy":
@@ -51,7 +82,7 @@ func postJSON(t *testing.T, a *app, ctx context.Context, path, body string) stri
 	case "/api/sell":
 		a.handleSell(recorder, request)
 	}
-	return recorder.Body.String()
+	return recorder
 }
 
 // fakeSellCrypto answers quote-usdt with a fixed quote and confirms any watch-usdt,
@@ -60,7 +91,7 @@ func fakeSellCrypto(watchArgsFile string) string {
 	return `
 case "$1" in
   quote-usdt) echo '{"event":"usdt_quoted","quoted_usdt_base_units":"1000000","exchange_rate":"5.00"}' ;;
-  watch-usdt) echo "$@" >> ` + watchArgsFile + `; echo '{"event":"deposit_confirmed","tx_hash":"0xabc"}' ;;
+  watch-usdt) echo "$@" >> ` + watchArgsFile + `; printf '{"event":"deposit_confirmed","tx_hash":"0xabc","received_usdt_base_units":"%s"}\n' "$3" ;;
 esac
 `
 }
@@ -69,16 +100,20 @@ func TestBuyHidesProviderErrorsAndKeepsLargeNumbersExact(t *testing.T) {
 	binDir := t.TempDir()
 	writeFakeCLI(t, binDir, "pix-cli", `
 echo '{"event":"qrcode_created","transaction_id":"pix_1"}'
-echo '{"event":"payment_confirmed","transaction_id":"pix_1"}'
+echo '{"event":"payment_confirmed","transaction_id":"pix_1","amount_cents":10100}'
 `)
 	writeFakeCLI(t, binDir, "crypto-cli", `
+if [ "$1" = "quote-usdt" ]; then
+    echo '{"event":"usdt_quoted","quoted_usdt_base_units":"15000000"}'
+    exit 0
+fi
 echo '{"event":"conversion_calculated","amount_usdt_base_units":123456789012345678901234}'
 echo 'not json'
 echo '{"event":"error","message":"HTTP 500: internal provider detail"}'
 exit 1
 `)
 
-	body := postJSON(t, newApp(testConfig(binDir)), context.Background(), "/api/buy",
+	body := postJSON(t, newTestApp(t, testConfig(binDir)), context.Background(), "/api/buy",
 		`{"amount_cents": 10000, "to_address": "`+validAddress+`"}`)
 
 	if strings.Contains(body, "internal provider detail") {
@@ -95,12 +130,20 @@ exit 1
 func TestBuyKeepsRunningAfterTheBrowserDisconnects(t *testing.T) {
 	binDir := t.TempDir()
 	marker := filepath.Join(binDir, "usdt-sent")
-	writeFakeCLI(t, binDir, "pix-cli", `sleep 0.2; echo '{"event":"payment_confirmed"}'`)
-	writeFakeCLI(t, binDir, "crypto-cli", `touch `+marker+`; echo '{"event":"tx_confirmed"}'`)
+	writeFakeCLI(t, binDir, "pix-cli", `sleep 0.2; echo '{"event":"payment_confirmed","amount_cents":10100}'`)
+	writeFakeCLI(t, binDir, "crypto-cli", `
+case "$1" in
+    quote-usdt) echo '{"event":"usdt_quoted","quoted_usdt_base_units":"15000000"}' ;;
+    send-usdt)
+        echo '{"event":"tx_prepared","signed_transfer":"a7fe5673af","tx_hash":"`+testTxHash+`"}'
+        IFS= read -r ack && [ "$ack" = 'broadcast `+testTxHash+`' ] || exit 1
+        touch `+marker+`
+        echo '{"event":"tx_confirmed","tx_hash":"`+testTxHash+`"}' ;;
+esac`)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	postJSON(t, newApp(testConfig(binDir)), ctx, "/api/buy", `{"amount_cents": 10000, "to_address": "`+validAddress+`"}`)
+	postJSON(t, newTestApp(t, testConfig(binDir)), ctx, "/api/buy", `{"amount_cents": 10000, "to_address": "`+validAddress+`"}`)
 
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("USDT step did not run after the request was cancelled: %v", err)
@@ -112,9 +155,9 @@ func TestSellWaitsForAReservedAmountAndPassesPixKeyThroughEnvironment(t *testing
 	payoutCall := filepath.Join(binDir, "payout-call")
 	watchArgs := filepath.Join(binDir, "watch-args")
 	writeFakeCLI(t, binDir, "crypto-cli", fakeSellCrypto(watchArgs))
-	writeFakeCLI(t, binDir, "pix-cli", `echo "args=$@ key=$PAYOUT_PIX_KEY" > `+payoutCall+`; echo '{"event":"payout_completed","payout_id":"po_1"}'`)
+	writeFakeCLI(t, binDir, "pix-cli", `echo "args=$@ key=$PAYOUT_PIX_KEY" > `+payoutCall+`; echo '{"event":"payout_completed","payout_id":"po_1","amount_cents":900}'`)
 
-	body := postJSON(t, newApp(testConfig(binDir)), context.Background(), "/api/sell",
+	body := postJSON(t, newTestApp(t, testConfig(binDir)), context.Background(), "/api/sell",
 		`{"amount_cents": 1000, "pix_key": "ana@example.com", "pix_key_type": "EMAIL"}`)
 
 	call, err := os.ReadFile(payoutCall)
@@ -144,11 +187,11 @@ func TestConcurrentSellsWithTheSameQuoteWaitForDifferentAmounts(t *testing.T) {
 	binDir := t.TempDir()
 	watchArgs := filepath.Join(binDir, "watch-args")
 	writeFakeCLI(t, binDir, "crypto-cli", fakeSellCrypto(watchArgs))
-	writeFakeCLI(t, binDir, "pix-cli", `echo '{"event":"payout_completed"}'`)
-	a := newApp(testConfig(binDir))
+	writeFakeCLI(t, binDir, "pix-cli", `echo '{"event":"payout_completed","amount_cents":900}'`)
+	a := newTestApp(t, testConfig(binDir))
 
 	// Hold the first reservation open, as a still-running order would.
-	first, err := a.deposits.reserve(1_000_000)
+	first, err := a.deposits.reserve(1_000_000, "already-open")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +210,7 @@ func TestRequestValidation(t *testing.T) {
 	binDir := t.TempDir()
 	writeFakeCLI(t, binDir, "pix-cli", `echo ran > `+filepath.Join(binDir, "ran"))
 	writeFakeCLI(t, binDir, "crypto-cli", `echo ran > `+filepath.Join(binDir, "ran"))
-	a := newApp(testConfig(binDir))
+	a := newTestApp(t, testConfig(binDir))
 
 	cases := []struct{ name, path, body string }{
 		{"zero amount", "/api/buy", `{"amount_cents": 0, "to_address": "` + validAddress + `"}`},
@@ -177,6 +220,7 @@ func TestRequestValidation(t *testing.T) {
 		{"bad address", "/api/buy", `{"amount_cents": 100, "to_address": "0x123"}`},
 		{"unknown field", "/api/buy", `{"amount_cents": 100, "to_address": "` + validAddress + `", "x": 1}`},
 		{"null body", "/api/buy", `null`},
+		{"two JSON objects", "/api/buy", `{"amount_cents": 100, "to_address": "` + validAddress + `"}{}`},
 		{"payout below minimum", "/api/sell", `{"amount_cents": 449, "pix_key": "a@b.co", "pix_key_type": "EMAIL"}`},
 		{"bad key type", "/api/sell", `{"amount_cents": 1000, "pix_key": "a@b.co", "pix_key_type": "IBAN"}`},
 		{"key does not match type", "/api/sell", `{"amount_cents": 1000, "pix_key": "abc", "pix_key_type": "CPF"}`},
@@ -197,7 +241,7 @@ func TestRequestValidation(t *testing.T) {
 
 func TestNonJSONContentTypeIsRejected(t *testing.T) {
 	binDir := t.TempDir()
-	a := newApp(testConfig(binDir))
+	a := newTestApp(t, testConfig(binDir))
 	request := httptest.NewRequest(http.MethodPost, "/api/buy",
 		strings.NewReader(`{"amount_cents": 100, "to_address": "`+validAddress+`"}`))
 	request.Header.Set("Content-Type", "text/plain")
@@ -209,7 +253,7 @@ func TestNonJSONContentTypeIsRejected(t *testing.T) {
 }
 
 func TestBusyServerRejectsNewFlows(t *testing.T) {
-	a := newApp(testConfig(t.TempDir()))
+	a := newTestApp(t, testConfig(t.TempDir()))
 	for range a.cfg.maxOpenFlows {
 		a.flowSlots <- struct{}{}
 	}
@@ -220,12 +264,13 @@ func TestBusyServerRejectsNewFlows(t *testing.T) {
 }
 
 func TestDepositReservations(t *testing.T) {
-	deposits := newDepositReservations(2, 0)
-	first, err := deposits.reserve(500)
+	dir := t.TempDir()
+	deposits := depositReservations{dir: dir, tagMax: 2}
+	first, err := deposits.reserve(500, "first")
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := deposits.reserve(500)
+	second, err := deposits.reserve(500, "second")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,27 +278,12 @@ func TestDepositReservations(t *testing.T) {
 		t.Fatalf("got %d and %d, want 501 and 502", first, second)
 	}
 	// A different quote whose range overlaps must skip amounts already reserved.
-	if overlapping, err := deposits.reserve(499); err != nil || overlapping != 500 {
+	if overlapping, err := deposits.reserve(499, "overlapping"); err != nil || overlapping != 500 {
 		t.Fatalf("got %d, %v; want 500", overlapping, err)
 	}
-	if _, err := deposits.reserve(500); !errors.Is(err, errNoFreeDepositAmount) {
-		t.Fatalf("expected exhaustion, got %v", err)
-	}
-
-	deposits.release(first)
-	deadline := time.Now().Add(time.Second)
-	for {
-		again, err := deposits.reserve(500)
-		if err == nil {
-			if again != first {
-				t.Fatalf("got %d, want released amount %d", again, first)
-			}
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("released amount never became free")
-		}
-		time.Sleep(10 * time.Millisecond)
+	resumed := depositReservations{dir: dir, tagMax: 2}
+	if _, err := resumed.reserve(500, "after-restart"); !errors.Is(err, errNoFreeDepositAmount) {
+		t.Fatalf("expected used amounts to stay reserved after restart, got %v", err)
 	}
 }
 
@@ -299,6 +329,7 @@ func TestConfigPairsSandboxPixWithTestnetOnly(t *testing.T) {
 		"WARPPAY_PAYOUT_TIMEOUT_SECS": "120", "WARPPAY_BROADCAST_TIMEOUT_SECS": "120",
 		"WARPPAY_CONFIRMATION_TIMEOUT_SECS": "600", "WARPPAY_POLL_INTERVAL_MS": "4000",
 		"WARPPAY_PIX_SANDBOX": "true", "POLYGON_CHAIN_ID": "137",
+		"WARPPAY_STATE_DIR": "state", "WARPPAY_STREAM_WRITE_TIMEOUT_MS": "1000",
 	}
 	for name, value := range env {
 		t.Setenv(name, value)

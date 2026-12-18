@@ -89,8 +89,10 @@ pub fn brl_cents_to_token_units(amount_brl_cents: u64, rate: Rate, decimals: u8)
 /// Live USDT price in BRL from CoinGecko's public API.
 pub struct CoinGeckoRateProvider {
     http: reqwest::Client,
-    url: String,
+    url: reqwest::Url,
 }
+
+const MAX_RATE_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 struct CoinGeckoResponse<'a> {
@@ -107,8 +109,18 @@ struct CoinGeckoPrice<'a> {
 
 impl CoinGeckoRateProvider {
     pub fn new(url: String, timeout: Duration) -> Result<Self> {
+        let url = reqwest::Url::parse(&url).context("invalid COINGECKO_RATE_URL")?;
+        if url.scheme() != "https"
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            bail!("COINGECKO_RATE_URL must use HTTPS without user information or a fragment");
+        }
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("failed to build the CoinGecko HTTP client")?;
         Ok(Self { http, url })
@@ -116,25 +128,41 @@ impl CoinGeckoRateProvider {
 
     /// Expects `{ "tether": { "brl": <price> } }`, which is already BRL per USDT.
     pub async fn fetch_rate(&self) -> Result<Rate> {
-        let body = self
+        let mut response = self
             .http
-            .get(&self.url)
+            .get(self.url.clone())
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("CoinGecko request failed")?
             .error_for_status()
-            .context("CoinGecko returned an HTTP error (rate limited?)")?
-            .text()
+            .map_err(reqwest::Error::without_url)
+            .context("CoinGecko returned an HTTP error")?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .context("failed to read CoinGecko response")?;
-        parse_coingecko_rate(&body)
+            .map_err(reqwest::Error::without_url)
+            .context("read CoinGecko response")?
+        {
+            if chunk.len() > MAX_RATE_RESPONSE_BYTES - body.len() {
+                bail!("CoinGecko rate response exceeds its size limit");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        parse_coingecko_rate(std::str::from_utf8(&body).context("CoinGecko response is not UTF-8")?)
     }
 }
 
 fn parse_coingecko_rate(body: &str) -> Result<Rate> {
-    let response: CoinGeckoResponse = serde_json::from_str(body)
-        .with_context(|| format!("unexpected CoinGecko response: {body}"))?;
-    response.tether.brl.get().parse()
+    let response: CoinGeckoResponse =
+        serde_json::from_str(body).context("unexpected CoinGecko response structure")?;
+    response
+        .tether
+        .brl
+        .get()
+        .parse()
+        .map_err(|_| anyhow!("CoinGecko returned an invalid BRL price"))
 }
 
 #[cfg(test)]

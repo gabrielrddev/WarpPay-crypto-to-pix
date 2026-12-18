@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -27,39 +30,54 @@ const (
 // flow keeps running and the remaining events are dropped.
 type eventStream struct {
 	writer       http.ResponseWriter
-	flusher      http.Flusher
-	startedAt    time.Time
+	controller   *http.ResponseController
+	writeTimeout time.Duration
 	log          *slog.Logger
 	isClientGone bool
 }
 
-func openEventStream(w http.ResponseWriter, log *slog.Logger) (*eventStream, error) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+func openEventStream(w http.ResponseWriter, writeTimeout time.Duration) (*eventStream, error) {
+	if _, ok := w.(http.Flusher); !ok {
 		return nil, errors.New("response writer does not support streaming")
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	flusher.Flush()
-	return &eventStream{writer: w, flusher: flusher, startedAt: time.Now(), log: log}, nil
+	return &eventStream{writer: w, controller: http.NewResponseController(w), writeTimeout: writeTimeout}, nil
+}
+
+func (s *eventStream) open(log *slog.Logger) {
+	s.log = log
+	s.writer.Header().Set("Content-Type", "text/event-stream")
+	s.writer.Header().Set("Cache-Control", "no-store")
 }
 
 func (s *eventStream) send(event map[string]any) {
 	if s.isClientGone {
 		return
 	}
-	event["elapsed_ms"] = time.Since(s.startedAt).Milliseconds()
 	payload, err := json.Marshal(event)
 	if err != nil {
 		s.log.Error("failed to encode event for the browser", "event", event["event"], "error", err)
 		return
 	}
-	if _, err := fmt.Fprintf(s.writer, "data: %s\n\n", payload); err != nil {
+	if err := s.write(payload); err != nil {
 		s.isClientGone = true
-		s.log.Info("browser disconnected; the flow keeps running", "error", err)
-		return
+		s.log.Info("event stream closed; the order keeps running", "error", err)
 	}
-	s.flusher.Flush()
+}
+
+func (s *eventStream) write(payload []byte) error {
+	if err := s.controller.SetWriteDeadline(time.Now().Add(s.writeTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	if _, err := fmt.Fprintf(s.writer, "data: %s\n\n", payload); err != nil {
+		return err
+	}
+	if err := s.controller.Flush(); err != nil {
+		return err
+	}
+	if err := s.controller.SetWriteDeadline(time.Time{}); !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
 }
 
 // cliCall is one run of pix-cli or crypto-cli.
@@ -68,21 +86,40 @@ type cliCall struct {
 	args   []string
 	// extraEnv carries values that must not show up in the process list, like a PIX key.
 	extraEnv []string
+	input    string
 }
 
 // runCLI starts a CLI, passes every JSON event it prints to onEvent and returns its exit
 // code. The CLI's own logs go straight to our stderr, tagged with the same request id.
-func (a *app) runCLI(ctx context.Context, flow flowContext, call cliCall, onEvent func(map[string]any)) int {
+func (a *app) runCLI(ctx context.Context, flow *flowContext, call cliCall, onEvent func(map[string]any)) int {
+	if flow.hasStorageError {
+		return exitCodeNotStarted
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	log := flow.log.With("cli", call.binary, "command", call.args[0])
 	cmd := exec.CommandContext(ctx, filepath.Join(a.cfg.binDir, call.binary), call.args...)
-	cmd.Env = append(os.Environ(), "WARPPAY_REQUEST_ID="+flow.requestID)
+	cmd.Env = cliEnvironment(call.binary, flow.requestID)
+	cmd.Env = append(cmd.Env, "WARPPAY_PIX_SANDBOX="+strconv.FormatBool(a.cfg.pixSandbox),
+		"POLYGON_CHAIN_ID="+strconv.FormatInt(a.cfg.polygonChainID, 10))
 	cmd.Env = append(cmd.Env, call.extraEnv...)
 	cmd.Stderr = os.Stderr
+	if call.input != "" {
+		cmd.Stdin = strings.NewReader(call.input)
+	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		log.Error("failed to open CLI stdout", "error", err)
 		return exitCodeNotStarted
+	}
+	var broadcastAck io.WriteCloser
+	if call.binary == "crypto-cli" && call.args[0] == "send-usdt" {
+		broadcastAck, err = cmd.StdinPipe()
+		if err != nil {
+			log.Error("failed to open broadcast acknowledgement pipe", "error", err)
+			return exitCodeNotStarted
+		}
 	}
 	if err := cmd.Start(); err != nil {
 		log.Error("failed to start CLI", "path", cmd.Path, "error", err)
@@ -98,6 +135,17 @@ func (a *app) runCLI(ctx context.Context, flow flowContext, call cliCall, onEven
 			continue
 		}
 		onEvent(event)
+		if flow.hasStorageError {
+			cancel()
+			break
+		}
+		if broadcastAck != nil && event["event"] == "tx_prepared" {
+			if err := acknowledgeBroadcast(broadcastAck, event); err != nil {
+				log.Error("failed to acknowledge saved transaction", "error", err)
+				cancel()
+				break
+			}
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		log.Error("failed to read CLI output; stopping it", "error", err)
@@ -116,6 +164,33 @@ func (a *app) runCLI(ctx context.Context, flow flowContext, call cliCall, onEven
 	return exitCode
 }
 
+func acknowledgeBroadcast(pipe io.WriteCloser, event map[string]any) error {
+	hash, ok := event["tx_hash"].(string)
+	if !ok || !txHashPattern.MatchString(hash) {
+		return errors.Join(errors.New("prepared transaction is missing a valid hash"), pipe.Close())
+	}
+	_, err := fmt.Fprintf(pipe, "broadcast %s\n", hash)
+	return errors.Join(err, pipe.Close())
+}
+
+func cliEnvironment(binary, requestID string) []string {
+	keys := []string{"PATH", "RUST_LOG", "RUST_BACKTRACE", "RUST_LIB_BACKTRACE", "PROVIDER_HTTP_TIMEOUT_MS"}
+	switch binary {
+	case "pix-cli":
+		keys = append(keys, "ABACATEPAY_API_KEY", "ABACATEPAY_BASE_URL", "PIX_RETRY_ATTEMPTS", "PIX_RETRY_BACKOFF_MS")
+	case "crypto-cli":
+		keys = append(keys, "ALCHEMY_RPC_URL_POLYGON", "WALLET_PRIVATE_KEY", "USDT_CONTRACT_ADDRESS_POLYGON",
+			"COINGECKO_RATE_URL", "WARPPAY_POLYGON_LOG_BATCH_BLOCKS")
+	}
+	environment := []string{"WARPPAY_MANAGED_PROCESS=1", "WARPPAY_REQUEST_ID=" + requestID}
+	for _, name := range keys {
+		if value, exists := os.LookupEnv(name); exists {
+			environment = append(environment, name+"="+value)
+		}
+	}
+	return environment
+}
+
 // decodeEvent keeps numbers as json.Number, so large token amounts are never rounded
 // through float64 on their way to the browser.
 func decodeEvent(line []byte) (map[string]any, error) {
@@ -127,6 +202,10 @@ func decodeEvent(line []byte) (map[string]any, error) {
 	}
 	if event == nil {
 		return nil, errors.New("event is JSON null")
+	}
+	var extra json.RawMessage
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, errors.New("expected exactly one CLI event")
 	}
 	return event, nil
 }

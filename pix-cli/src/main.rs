@@ -1,8 +1,8 @@
 //! pix-cli: create a PIX charge and watch it until it is paid, or send a PIX payout.
 //!
 //! Events go to stdout as JSON Lines; logs go to stderr.
-//! Exit codes: 0 = paid / payout completed, 3 = charge expired, 1 = any error
-//! (2 is left to clap for bad arguments).
+//! Exit codes: 0 = successful command, 1 = operation failed, 2 = invalid arguments,
+//! 3 = charge expired, 4 = order lookup returned no record.
 
 mod abacatepay_client;
 mod models;
@@ -20,12 +20,20 @@ use common::{
 use serde_json::json;
 use tracing::Instrument;
 
-use abacatepay_client::AbacatePayClient;
-use models::{CreatePayload, CreateRequest, PayoutRequest, PayoutStatus, PixStatus};
+use abacatepay_client::{AbacatePayClient, PayoutLookup};
+use models::{
+    ChargeMetadata, CreatePayload, CreateRequest, PayoutData, PayoutRequest, PayoutStatus,
+    PixDestination, PixStatus,
+};
 
 const EXIT_ERROR: u8 = 1;
 const EXIT_EXPIRED: u8 = 3;
+const EXIT_NOT_FOUND: u8 = 4;
 const MILLIS_PER_SECOND: i64 = 1000;
+const TEST_KEY_PREFIX: &str = "abc_dev_";
+const LIVE_KEY_PREFIX: &str = "abc_prod_";
+const MIN_PIX_PAYOUT_CENTS: u64 = 100;
+const MIN_CHARGE_EXPIRY_SECONDS: u32 = 300;
 
 #[derive(Parser)]
 #[command(
@@ -43,11 +51,34 @@ enum Command {
     CreateAndWatch(CreateAndWatchArgs),
     /// Send a PIX payout to a PIX key and poll until it completes or fails.
     Payout(PayoutArgs),
-    /// Print the current status of a charge (manual debugging).
-    CheckStatus {
-        #[arg(long)]
-        charge_id: String,
-    },
+    /// Look up a charge by AbacatePay ID or by the order ID.
+    CheckStatus(ChargeStatusArgs),
+    /// Look up a PIX transfer by AbacatePay ID or by the order ID.
+    CheckPayout(PayoutStatusArgs),
+}
+
+#[derive(Parser)]
+struct ChargeStatusArgs {
+    #[arg(
+        long,
+        required_unless_present = "external_id",
+        conflicts_with = "external_id"
+    )]
+    charge_id: Option<String>,
+    #[arg(long)]
+    external_id: Option<String>,
+}
+
+#[derive(Parser)]
+struct PayoutStatusArgs {
+    #[arg(
+        long,
+        required_unless_present = "external_id",
+        conflicts_with = "external_id"
+    )]
+    payout_id: Option<String>,
+    #[arg(long)]
+    external_id: Option<String>,
 }
 
 #[derive(Parser)]
@@ -72,9 +103,6 @@ struct CreateAndWatchArgs {
 struct PayoutArgs {
     #[arg(long)]
     amount_cents: u64,
-    /// Destination PIX key. Read from the environment so it never shows up in `ps`.
-    #[arg(long, env = "PAYOUT_PIX_KEY", hide_env_values = true)]
-    pix_key: String,
     #[arg(long, value_enum)]
     pix_key_type: PixKeyType,
     /// Our order id, sent to AbacatePay as `externalId`.
@@ -112,11 +140,13 @@ impl PixKeyType {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let dotenv_result = dotenvy::dotenv();
+    let dotenv_result = std::env::var_os("WARPPAY_MANAGED_PROCESS")
+        .is_none()
+        .then(dotenvy::dotenv);
     init_tracing();
-    if let Err(e) = dotenv_result {
+    if let Some(Err(e)) = dotenv_result {
         if !e.not_found() {
-            tracing::warn!(error = %e, ".env exists but could not be loaded");
+            tracing::warn!(".env exists but could not be loaded");
         }
     }
 
@@ -136,27 +166,69 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<ExitCode> {
     let base_url = required_env("ABACATEPAY_BASE_URL")?;
-    if base_url.ends_with('/') {
-        bail!("ABACATEPAY_BASE_URL must not end with /");
-    }
-    let client = AbacatePayClient::new(
-        required_env("ABACATEPAY_API_KEY")?,
-        base_url,
-        provider_http_timeout()?,
-    )?;
+    let sandbox = parsed_env("WARPPAY_PIX_SANDBOX")?;
+    let api_key = required_env("ABACATEPAY_API_KEY")?;
+    check_key_mode(&api_key, sandbox)?;
+    let client = AbacatePayClient::new(api_key, &base_url, sandbox, provider_http_timeout()?)?;
     match cli.command {
         Command::CreateAndWatch(args) => {
+            if args.sandbox != sandbox {
+                bail!("--sandbox must match WARPPAY_PIX_SANDBOX");
+            }
             create_and_watch(&client, RetryPolicy::from_env()?, args).await
         }
-        Command::Payout(args) => payout_and_watch(&client, RetryPolicy::from_env()?, args).await,
-        Command::CheckStatus { charge_id } => {
-            let check = client.check(&charge_id).await?;
-            emit(
-                json!({"event": "status", "transaction_id": charge_id, "status": check.status.as_str()}),
-            );
-            Ok(ExitCode::SUCCESS)
+        Command::Payout(args) => {
+            if sandbox {
+                bail!("AbacatePay does not support third-party PIX transfers in test mode");
+            }
+            payout_and_watch(&client, RetryPolicy::from_env()?, args).await
         }
+        Command::CheckStatus(args) => check_charge_status(&client, args, sandbox).await,
+        Command::CheckPayout(args) => check_payout_status(&client, args, sandbox).await,
     }
+}
+
+fn check_key_mode(api_key: &str, sandbox: bool) -> Result<()> {
+    let expected = if sandbox {
+        TEST_KEY_PREFIX
+    } else {
+        LIVE_KEY_PREFIX
+    };
+    if api_key
+        .strip_prefix(expected)
+        .is_some_and(|suffix| !suffix.is_empty())
+    {
+        return Ok(());
+    }
+    bail!("ABACATEPAY_API_KEY does not match WARPPAY_PIX_SANDBOX");
+}
+
+async fn check_charge_status(
+    client: &AbacatePayClient,
+    args: ChargeStatusArgs,
+    sandbox: bool,
+) -> Result<ExitCode> {
+    if let Some(id) = args.charge_id {
+        let check = client.check(&id).await?;
+        emit(json!({"event": "status", "transaction_id": id, "status": check.status.as_str()}));
+        return Ok(ExitCode::SUCCESS);
+    }
+    let order_id = args.external_id.context("missing charge order id")?;
+    let Some(charge) = client.find_charge(&order_id).await? else {
+        emit(json!({"event": "charge_not_found"}));
+        return Ok(ExitCode::from(EXIT_NOT_FOUND));
+    };
+    if charge.dev_mode != sandbox {
+        bail!("charge environment does not match WARPPAY_PIX_SANDBOX");
+    }
+    emit(json!({
+        "event": "status",
+        "transaction_id": charge.id,
+        "status": charge.status.as_str(),
+        "amount_cents": charge.amount,
+        "external_id": charge.order_id()?,
+    }));
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn create_and_watch(
@@ -164,14 +236,26 @@ async fn create_and_watch(
     retry: RetryPolicy,
     args: CreateAndWatchArgs,
 ) -> Result<ExitCode> {
+    if args.amount_cents == 0 || args.poll_interval_ms == 0 || args.external_id.is_empty() {
+        bail!("charge requires a positive amount, a poll interval, and an order id");
+    }
+    if args.expires_in_secs < MIN_CHARGE_EXPIRY_SECONDS {
+        bail!("charge expiration is below the provider minimum");
+    }
     let request = CreateRequest::pix(CreatePayload {
         amount: args.amount_cents,
         expires_in: args.expires_in_secs,
         description: args.description,
+        metadata: ChargeMetadata {
+            warppay_order_id: args.external_id.clone(),
+        },
         external_id: args.external_id,
     });
     let (created, _) = timed("pix_create", client.create(&request)).await;
     let charge = created.context("failed to create PIX charge")?;
+    if charge.dev_mode != args.sandbox || charge.amount != args.amount_cents {
+        bail!("provider charge environment or amount does not match the request");
+    }
     let expires_at = charge_expiry_ms(charge.expires_at.as_deref(), args.expires_in_secs);
 
     emit(json!({
@@ -210,8 +294,8 @@ fn charge_expiry_ms(provider_expires_at: Option<&str>, expires_in_secs: u32) -> 
     };
     match DateTime::parse_from_rfc3339(raw) {
         Ok(expiry) => expiry.timestamp_millis(),
-        Err(e) => {
-            tracing::warn!(expires_at = raw, error = %e, "provider sent an invalid expiresAt; using expires_in");
+        Err(_) => {
+            tracing::warn!("provider sent an invalid expiresAt; using expires_in");
             fallback()
         }
     }
@@ -236,11 +320,7 @@ async fn poll_charge_until_final(
     // Bounded by the charge expiry.
     loop {
         ticker.tick().await;
-        if now_ms() >= watch.expires_at {
-            emit(json!({"event": "expired", "transaction_id": watch.charge_id}));
-            stats.emit_summary("expired", watch.charge_id);
-            return Ok(ExitCode::from(EXIT_EXPIRED));
-        }
+        let is_last_check = now_ms() >= watch.expires_at;
 
         let (checked, latency_ms) = timed(
             "pix_check_status",
@@ -266,7 +346,10 @@ async fn poll_charge_until_final(
                 stats.emit_summary("expired", watch.charge_id);
                 return Ok(ExitCode::from(EXIT_EXPIRED));
             }
-            status @ (PixStatus::Pending | PixStatus::Unknown(_)) => {
+            PixStatus::Pending | PixStatus::Unknown if is_last_check => {
+                bail!("provider has not reported a final charge status after expiry");
+            }
+            status @ (PixStatus::Pending | PixStatus::Unknown) => {
                 tracing::debug!(status = status.as_str(), "charge still pending");
             }
         }
@@ -278,28 +361,39 @@ async fn payout_and_watch(
     retry: RetryPolicy,
     args: PayoutArgs,
 ) -> Result<ExitCode> {
+    if args.amount_cents < MIN_PIX_PAYOUT_CENTS
+        || args.poll_interval_ms == 0
+        || args.timeout_secs == 0
+        || args.external_id.is_empty()
+    {
+        bail!("PIX transfer requires a valid amount, a poll interval, a timeout, and an order id");
+    }
     let request = PayoutRequest {
         amount: args.amount_cents,
         external_id: args.external_id,
         description: args.description,
-        pix_key: args.pix_key,
-        pix_key_type: args.pix_key_type.as_str().to_string(),
+        pix: PixDestination {
+            key: required_env("PAYOUT_PIX_KEY")?,
+            key_type: args.pix_key_type.as_str(),
+        },
     };
 
-    // Not retried: if the request went through but the response was lost, a retry could
-    // pay the customer twice.
-    let (created, _) = timed("pix_payout_create", client.create_payout(&request)).await;
-    let payout = created.context("failed to create payout")?;
-    emit(json!({
-        "event": "payout_created",
-        "payout_id": payout.id,
-        "amount_cents": payout.amount,
-        "status": payout.status.as_str(),
-    }));
+    // A lost response can be reconciled by the provider's externalId.
+    let payout = client
+        .create_payout(&request)
+        .await
+        .context("failed to send PIX")?;
+    if payout.amount != request.amount || payout.external_id != request.external_id {
+        bail!("provider transfer amount or order id does not match the request");
+    }
+    emit_payout("payout_created", &payout, false)?;
+    if let Some(code) = report_final_payout(&payout, false)? {
+        return Ok(code);
+    }
 
     let watch = PayoutWatch {
         retry,
-        payout_id: &payout.id,
+        payout: &payout,
         deadline: Instant::now() + Duration::from_secs(args.timeout_secs),
         poll_interval_ms: args.poll_interval_ms,
     };
@@ -308,7 +402,7 @@ async fn payout_and_watch(
 
 struct PayoutWatch<'a> {
     retry: RetryPolicy,
-    payout_id: &'a str,
+    payout: &'a PayoutData,
     deadline: Instant,
     poll_interval_ms: u64,
 }
@@ -317,14 +411,34 @@ async fn poll_payout_until_final(
     client: &AbacatePayClient,
     watch: PayoutWatch<'_>,
 ) -> Result<ExitCode> {
-    let payout_id = watch.payout_id;
+    let payout_id = watch.payout.id.as_str();
     let mut stats = PollStats::start();
     let mut ticker = tokio::time::interval(Duration::from_millis(watch.poll_interval_ms));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         ticker.tick().await;
-        if Instant::now() >= watch.deadline {
+        let is_last_check = Instant::now() >= watch.deadline;
+        let (fetched, latency_ms) = timed(
+            "pix_payout_get",
+            with_retries("pix_payout_get", watch.retry, || {
+                client.get_payout(PayoutLookup::ProviderId(payout_id))
+            }),
+        )
+        .await;
+        stats.record(latency_ms);
+        let current = fetched?.context("provider could not find an acknowledged PIX transfer")?;
+        if current.id != payout_id
+            || current.amount != watch.payout.amount
+            || current.external_id != watch.payout.external_id
+        {
+            bail!("provider returned details for a different PIX transfer");
+        }
+        if let Some(code) = report_final_payout(&current, false)? {
+            stats.emit_summary(current.status.as_str(), payout_id);
+            return Ok(code);
+        }
+        if is_last_check {
             tracing::warn!(
                 payout_id,
                 "payout still pending at timeout; final state unknown"
@@ -333,35 +447,70 @@ async fn poll_payout_until_final(
             stats.emit_summary("payout_timeout", payout_id);
             return Ok(ExitCode::from(EXIT_ERROR));
         }
-
-        let (fetched, latency_ms) = timed(
-            "pix_payout_get",
-            with_retries("pix_payout_get", watch.retry, || {
-                client.get_payout(payout_id)
-            }),
-        )
-        .await;
-        stats.record(latency_ms);
-        let current = fetched?;
-        match current.status {
-            PayoutStatus::Completed => {
-                emit(
-                    json!({"event": "payout_completed", "payout_id": payout_id, "amount_cents": current.amount}),
-                );
-                stats.emit_summary("payout_completed", payout_id);
-                return Ok(ExitCode::SUCCESS);
-            }
-            PayoutStatus::Failed => {
-                tracing::warn!(payout_id = %payout_id, "payout failed at the provider");
-                emit(json!({"event": "payout_failed", "payout_id": payout_id}));
-                stats.emit_summary("payout_failed", payout_id);
-                return Ok(ExitCode::from(EXIT_ERROR));
-            }
-            status @ (PayoutStatus::Pending | PayoutStatus::Unknown(_)) => {
-                tracing::debug!(status = status.as_str(), "payout still pending");
-            }
-        }
     }
+}
+
+async fn check_payout_status(
+    client: &AbacatePayClient,
+    args: PayoutStatusArgs,
+    sandbox: bool,
+) -> Result<ExitCode> {
+    let lookup = match (&args.payout_id, &args.external_id) {
+        (Some(id), _) => PayoutLookup::ProviderId(id),
+        (_, Some(id)) => PayoutLookup::ExternalId(id),
+        _ => bail!("missing payout or order id"),
+    };
+    let Some(payout) = client.get_payout(lookup).await? else {
+        emit(json!({"event": "payout_not_found"}));
+        return Ok(ExitCode::from(EXIT_NOT_FOUND));
+    };
+    if args.payout_id.is_some_and(|id| id != payout.id)
+        || args.external_id.is_some_and(|id| id != payout.external_id)
+    {
+        bail!("provider returned details for a different PIX transfer");
+    }
+    if let Some(code) = report_final_payout(&payout, sandbox)? {
+        return Ok(code);
+    }
+    emit_payout("payout_pending", &payout, sandbox)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn report_final_payout(payout: &PayoutData, sandbox: bool) -> Result<Option<ExitCode>> {
+    if payout.dev_mode != sandbox {
+        bail!("transfer environment does not match WARPPAY_PIX_SANDBOX");
+    }
+    match payout.status {
+        PayoutStatus::Completed => {
+            emit_payout("payout_completed", payout, sandbox)?;
+            Ok(Some(ExitCode::SUCCESS))
+        }
+        PayoutStatus::Failed => {
+            tracing::warn!(payout_id = %payout.id, "payout failed at the provider");
+            emit_payout("payout_failed", payout, sandbox)?;
+            Ok(Some(ExitCode::from(EXIT_ERROR)))
+        }
+        PayoutStatus::Pending | PayoutStatus::Unknown => Ok(None),
+    }
+}
+
+fn emit_payout(event: &str, payout: &PayoutData, sandbox: bool) -> Result<()> {
+    if payout.dev_mode != sandbox {
+        bail!("transfer environment does not match WARPPAY_PIX_SANDBOX");
+    }
+    let net = payout
+        .amount
+        .checked_sub(payout.platform_fee)
+        .context("provider fee exceeds the transfer amount")?;
+    emit(json!({
+        "event": event,
+        "payout_id": payout.id,
+        "amount_cents": payout.amount,
+        "status": payout.status.as_str(),
+        "payout_provider_fee_cents": payout.platform_fee,
+        "payout_net_cents": net,
+    }));
+    Ok(())
 }
 
 /// Latency numbers for the `summary` event at the end of a polling loop.
@@ -439,6 +588,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_keys_from_a_different_environment() {
+        assert!(check_key_mode("abc_dev_fixture", true).is_ok());
+        assert!(check_key_mode("abc_prod_fixture", false).is_ok());
+        assert!(check_key_mode("abc_dev_fixture", false).is_err());
+        assert!(check_key_mode("abc_prod_fixture", true).is_err());
+        assert!(check_key_mode("abc_dev_", true).is_err());
+        assert!(check_key_mode("test", true).is_err());
+    }
 
     #[test]
     fn expiry_uses_provider_value_when_valid() {

@@ -3,4 +3,5 @@
 node_modules
 frontend/dist
 /warppay-backend
+/warppay-state/
 *.log

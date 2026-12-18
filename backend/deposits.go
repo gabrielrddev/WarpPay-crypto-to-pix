@@ -2,52 +2,40 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"math"
-	"sync"
-	"time"
+	"os"
+	"path/filepath"
+	"strconv"
 )
 
-var errNoFreeDepositAmount = errors.New("no free deposit amount near the quote")
+var errNoFreeDepositAmount = errors.New("no unused deposit amount near the quote")
 
-// depositReservations holds the exact USDT amount (in token units) every open sell order
-// is waiting for. Each order gets the quote plus the smallest tag (1..tagMax units) that no
-// other open order is using, so one deposit can never settle two orders.
-//
-// A released amount stays reserved for a cooldown, so a late deposit for an order that
-// just timed out cannot settle a new order asking for the same amount.
-// ponytail: in memory, so a restart forgets open orders; persist them, or give each order
-// its own deposit address, before this handles real customers.
 type depositReservations struct {
-	mu       sync.Mutex
-	reserved map[uint64]bool
-	tagMax   uint64
-	cooldown time.Duration
+	dir    string
+	tagMax uint64
 }
 
-func newDepositReservations(tagMax uint64, cooldown time.Duration) *depositReservations {
-	return &depositReservations{reserved: map[uint64]bool{}, tagMax: tagMax, cooldown: cooldown}
-}
-
-func (d *depositReservations) reserve(quotedUnits uint64) (uint64, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+func (d depositReservations) reserve(quotedUnits uint64, orderID string) (uint64, error) {
 	for tag := uint64(1); tag <= d.tagMax; tag++ {
 		if quotedUnits > math.MaxUint64-tag {
 			break
 		}
 		amount := quotedUnits + tag
-		if !d.reserved[amount] {
-			d.reserved[amount] = true
-			return amount, nil
+		path := filepath.Join(d.dir, strconv.FormatUint(amount, 10)+".deposit")
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
 		}
+		if err != nil {
+			return 0, fmt.Errorf("reserve deposit amount: %w", err)
+		}
+		// A late transfer can never settle a later order, including after a restart.
+		_, writeErr := file.WriteString(orderID)
+		if err := errors.Join(writeErr, file.Sync(), file.Close(), syncDirectory(d.dir)); err != nil {
+			return 0, fmt.Errorf("save deposit reservation: %w", err)
+		}
+		return amount, nil
 	}
 	return 0, errNoFreeDepositAmount
-}
-
-func (d *depositReservations) release(amount uint64) {
-	time.AfterFunc(d.cooldown, func() {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		delete(d.reserved, amount)
-	})
 }

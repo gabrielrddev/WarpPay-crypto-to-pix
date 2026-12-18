@@ -15,10 +15,10 @@ set -a
 set +a
 
 echo "==> building CLIs (Rust)..."
-cargo build --workspace
+cargo build --locked --workspace
 
 echo "==> building frontend (Svelte)..."
-(cd frontend && npm install --no-audit --no-fund && npm run build)
+(cd frontend && npm ci --no-audit --no-fund && npm run build)
 
 echo "==> building backend (Go)..."
 (cd backend && go build -o ../warppay-backend .)
